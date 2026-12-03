@@ -1,2 +1,0 @@
-# cbt-promax
-cbt promax
