@@ -4739,6 +4739,8 @@
     let violationCooldown = false;
     let initialViewportWidth = window.innerWidth;
     let initialViewportHeight = window.innerHeight;
+    let lastVolumeKeyTime = 0;
+    let lastPowerOrScreenKeyTime = 0;
 
     function handleViolationDetected(reason) {
       if (!state.activeExam || !state.antiCheatActive || state.isExamLocked || violationCooldown) return;
@@ -4914,10 +4916,30 @@
 
     function onWindowResize() {
       if (!state.antiCheatActive || state.isExamLocked) return;
-      const widthDrop = initialViewportWidth - window.innerWidth > 140;
-      const heightDrop = initialViewportHeight - window.innerHeight > 180;
+      // Abaikan resize wajar akibat munculnya keyboard virtual HP jika masih fokus pada textarea uraian
+      const activeTag = document.activeElement?.tagName?.toLowerCase();
+      if (activeTag === 'textarea' || activeTag === 'input') return;
+
+      const widthDrop = initialViewportWidth - window.innerWidth > 120;
+      const heightDrop = initialViewportHeight - window.innerHeight > 160;
       if (widthDrop || heightDrop) {
-        handleViolationDetected('Mengaktifkan Split-Screen / Mengubah Ukuran Layar');
+        handleViolationDetected('Mengaktifkan Split-Screen / Floating Window / Screenshot Gestur');
+      }
+    }
+
+    function onVisualViewportChange() {
+      if (!state.antiCheatActive || state.isExamLocked || !window.visualViewport) return;
+      const vv = window.visualViewport;
+      // Deteksi overlay asisten AI / panel screenshot mengambang / floating keyboard AI
+      const activeTag = document.activeElement?.tagName?.toLowerCase();
+      if (vv.offsetTop > 40 || vv.offsetLeft > 20) {
+        handleViolationDetected('Terdeteksi Overlay Layar / Asisten AI / Panel Screenshot');
+        return;
+      }
+      if (activeTag !== 'textarea' && activeTag !== 'input') {
+        if (window.innerHeight - vv.height > 150) {
+          handleViolationDetected('Terdeteksi Panel Keyboard AI / Pop-up Sistem di Luar Soal Uraian');
+        }
       }
     }
 
@@ -4925,15 +4947,76 @@
       if (state.antiCheatActive) e.preventDefault();
     }
 
+    function onClipboardOrSelectAction(e) {
+      if (!state.antiCheatActive) return;
+      e.preventDefault();
+      handleViolationDetected('Mencoba Menyalin / Menempel Teks atau Menggunakan Bantuan Keyboard AI');
+    }
+
+    function onBeforeInputExam(e) {
+      if (!state.antiCheatActive) return;
+      const blockedTypes = ['insertFromPaste', 'insertReplacementText', 'insertFromDrop', 'insertFromYank'];
+      if (e.inputType && blockedTypes.includes(e.inputType)) {
+        e.preventDefault();
+        handleViolationDetected('Terdeteksi Input Otomatis / Tempel Teks / Koreksi AI Keyboard');
+      }
+    }
+
     function onKeyDownExam(e) {
       if (!state.antiCheatActive) return;
+      const key = (e.key || '').toLowerCase();
+      const code = (e.code || '').toLowerCase();
+      const now = Date.now();
+
+      // 1. Deteksi tombol PrintScreen & Screenshot Hardware (Power + Volume Down/Up)
       if (
-        (e.ctrlKey && ['c', 'v', 'x', 'u', 's', 'p', 'a'].includes(e.key.toLowerCase())) ||
-        e.key === 'F12' ||
-        (e.ctrlKey && e.shiftKey && ['i', 'j', 'c'].includes(e.key.toLowerCase()))
+        key === 'printscreen' ||
+        code === 'printscreen' ||
+        key === 'snapshot' ||
+        e.keyCode === 44
       ) {
         e.preventDefault();
-        handleViolationDetected('Menekan Pintasan Keyboard Terlarang');
+        handleViolationDetected('Menekan Tombol Screenshot (PrintScreen)');
+        return;
+      }
+
+      if (key === 'volumedown' || key === 'volumeup' || code === 'volumedown' || code === 'volumeup') {
+        lastVolumeKeyTime = now;
+        if (now - lastPowerOrScreenKeyTime < 900) {
+          e.preventDefault();
+          handleViolationDetected('Terdeteksi Kombinasi Tombol Screenshot (Power + Volume)');
+          return;
+        }
+      }
+
+      if (key === 'power' || key === 'sleep' || key === 'wake' || code === 'power') {
+        lastPowerOrScreenKeyTime = now;
+        if (now - lastVolumeKeyTime < 900) {
+          e.preventDefault();
+          handleViolationDetected('Terdeteksi Kombinasi Tombol Screenshot (Power + Volume)');
+          return;
+        }
+      }
+
+      // 2. Deteksi pintasan screenshot OS (Win+Shift+S, Cmd+Shift+3/4/5) & Developer/Copy
+      if (
+        (e.metaKey && e.shiftKey && ['s', '3', '4', '5'].includes(key)) ||
+        (e.ctrlKey && e.shiftKey && ['s', 'i', 'j', 'c'].includes(key)) ||
+        (e.ctrlKey && ['c', 'v', 'x', 'u', 's', 'p', 'a'].includes(key)) ||
+        key === 'f12'
+      ) {
+        e.preventDefault();
+        handleViolationDetected('Menekan Pintasan Screenshot / Keyboard Terlarang');
+      }
+    }
+
+    function onKeyUpExam(e) {
+      if (!state.antiCheatActive) return;
+      const key = (e.key || '').toLowerCase();
+      const code = (e.code || '').toLowerCase();
+      if (key === 'printscreen' || code === 'printscreen' || e.keyCode === 44) {
+        e.preventDefault();
+        handleViolationDetected('Terdeteksi Tangkapan Layar (Screenshot)');
       }
     }
 
@@ -4946,8 +5029,17 @@
       document.addEventListener('fullscreenchange', onFullscreenChange);
       document.addEventListener('webkitfullscreenchange', onFullscreenChange);
       window.addEventListener('resize', onWindowResize);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', onVisualViewportChange);
+        window.visualViewport.addEventListener('scroll', onVisualViewportChange);
+      }
       document.addEventListener('contextmenu', onContextMenu);
-      document.addEventListener('keydown', onKeyDownExam);
+      document.addEventListener('copy', onClipboardOrSelectAction);
+      document.addEventListener('cut', onClipboardOrSelectAction);
+      document.addEventListener('paste', onClipboardOrSelectAction);
+      document.addEventListener('beforeinput', onBeforeInputExam);
+      document.addEventListener('keydown', onKeyDownExam, true);
+      document.addEventListener('keyup', onKeyUpExam, true);
     }
 
     function disableAntiCheat() {
@@ -4964,8 +5056,17 @@
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
       window.removeEventListener('resize', onWindowResize);
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', onVisualViewportChange);
+        window.visualViewport.removeEventListener('scroll', onVisualViewportChange);
+      }
       document.removeEventListener('contextmenu', onContextMenu);
-      document.removeEventListener('keydown', onKeyDownExam);
+      document.removeEventListener('copy', onClipboardOrSelectAction);
+      document.removeEventListener('cut', onClipboardOrSelectAction);
+      document.removeEventListener('paste', onClipboardOrSelectAction);
+      document.removeEventListener('beforeinput', onBeforeInputExam);
+      document.removeEventListener('keydown', onKeyDownExam, true);
+      document.removeEventListener('keyup', onKeyUpExam, true);
     }
 
     // =========================================================================
@@ -5075,7 +5176,10 @@
         answerInputHtml = `
           <div class="mt-4">
             <label class="block text-xs font-bold text-slate-600 mb-1.5">Tuliskan Jawaban Uraian Anda:</label>
-            <textarea id="uraian-answer-box" rows="6" placeholder="Ketik jawaban lengkap di sini..."
+            <textarea id="uraian-answer-box" rows="6"
+              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+              data-gramm="false" data-gramm_editor="false" data-enable-grammarly="false"
+              placeholder="Ketik jawaban lengkap secara manual di sini (Paste & Asisten AI dinonaktifkan)..."
               class="w-full p-4 rounded-2xl border border-slate-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-slate-900">${esc(currentAns || '')}</textarea>
           </div>
         `;
